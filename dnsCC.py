@@ -1,30 +1,87 @@
 #!/usr/bin/env python3
 """Lab DNS channel.
 
-`recv` is a tiny DNS server on a high port. `send` hides a short line in
-the labels of ordinary A queries aimed at that server. Nothing here talks
-to the public DNS tree.
+`recv` is a tiny DNS server. `send` hides the line in hex labels that look
+like short cache ids, not one long base32 name. A couple of ordinary names
+(www, cdn) go out with every line. Queries are paced like a stub resolver.
+--key seals the line with ChaCha20-Poly1305. Nothing here uses the public DNS.
 """
 
 from __future__ import annotations
 
 import argparse
-import base64
+import hashlib
+import os
 import socket
+import struct
 import sys
 import time
 
-CHUNK = 48
-ZONE = "ch.lab"
+ZONE = ("ch", "lab")
+CHUNK = 16
+GAP = 0.05
+AAD = b"dnscc-msg"
+DECOY_BEFORE = ("www",)
+DECOY_AFTER = ("cdn",)
 
 
-def b32encode(data: bytes) -> str:
-    return base64.b32encode(data).decode("ascii").rstrip("=").lower()
+def paint(text: str, code: str, enabled: bool) -> str:
+    if not enabled or not text:
+        return text
+    return f"\033[{code}m{text}\033[0m"
 
 
-def b32decode(text: str) -> bytes:
-    padded = text.upper() + ("=" * ((8 - len(text) % 8) % 8))
-    return base64.b32decode(padded, casefold=True)
+def banner(rows: list[tuple[str, str]], color: bool) -> str:
+    width = 46
+    rule = "═" * width
+    body = [paint("╔" + rule + "╗", "36", color)]
+    for text, code in rows:
+        shown = text[:width].ljust(width)
+        body.append(paint("║", "36", color) + paint(shown, code, color) + paint("║", "36", color))
+    body.append(paint("╚" + rule + "╝", "36", color))
+    return "\n".join(body) + "\n"
+
+
+def aead():
+    try:
+        from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
+    except ImportError as error:
+        raise SystemExit("для --key нужен пакет cryptography: pip install cryptography") from error
+    return ChaCha20Poly1305
+
+
+def derive_key(passphrase: str) -> bytes:
+    return hashlib.pbkdf2_hmac("sha256", passphrase.encode("utf-8"), b"dnscc-v1", 20000, dklen=32)
+
+
+def seal_frame(name: str, text: str, key: bytes | None) -> bytes:
+    raw = f"{name}\n{text}".encode("utf-8")
+    if key is None:
+        return b"\x00" + raw
+    nonce = os.urandom(12)
+    token = aead()(key).encrypt(nonce, raw, AAD)
+    return b"\x01" + nonce + token
+
+
+def open_frame(blob: bytes, key: bytes | None) -> tuple[str, str] | None:
+    try:
+        if not blob:
+            return None
+        if blob[0] == 0:
+            if key is not None:
+                return None
+            plain = blob[1:]
+        elif blob[0] == 1 and key is not None and len(blob) >= 29:
+            plain = aead()(key).decrypt(blob[1:13], blob[13:], AAD)
+        else:
+            return None
+        text = plain.decode("utf-8")
+    except Exception:
+        return None
+    if "\n" not in text:
+        return None
+    who, line = text.split("\n", 1)
+    return who, line
 
 
 def encode_name(name: str) -> bytes:
@@ -51,6 +108,8 @@ def decode_name(packet: bytes, offset: int) -> tuple[str, int]:
         if length & 0xC0:
             raise ValueError("сжатие имён в запросе не используется")
         offset += 1
+        if offset + length > len(packet):
+            raise ValueError("обрезанная DNS-метка")
         labels.append(packet[offset : offset + length].decode("ascii"))
         offset += length
         hops += 1
@@ -66,82 +125,108 @@ def build_query(qname: str, ident: int) -> bytes:
 def build_reply(query: bytes) -> bytes:
     if len(query) < 12:
         raise ValueError("короткий запрос")
-    ident = query[:2]
-    qname_end = 12
-    while qname_end < len(query) and query[qname_end] != 0:
-        qname_end += query[qname_end] + 1
-    qname_end += 1
-    question = query[12 : qname_end + 4]
-    header = ident + b"\x84\x00" + b"\x00\x01\x00\x01" + b"\x00\x00\x00\x00"
-    answer = b"\xc0\x0c" + b"\x00\x01\x00\x01" + b"\x00\x00\x00\x00" + b"\x00\x04" + bytes([127, 0, 0, 1])
+    end = 12
+    while end < len(query) and query[end] != 0:
+        end += query[end] + 1
+    end += 1
+    question = query[12 : end + 4]
+    header = query[:2] + b"\x84\x00" + b"\x00\x01\x00\x01" + b"\x00\x00\x00\x00"
+    answer = b"\xc0\x0c" + b"\x00\x01\x00\x01" + (60).to_bytes(4, "big") + b"\x00\x04" + bytes([127, 0, 0, 1])
     return header + question + answer
 
 
-def frame_labels(name: str, text: str) -> list[str]:
-    blob = b32encode(f"{name}\n{text}".encode("utf-8"))
-    parts = [blob[index : index + CHUNK] for index in range(0, len(blob), CHUNK)] or [""]
+def qnames_for(name: str, text: str, key: bytes | None) -> list[str]:
+    frame = seal_frame(name, text, key)
+    raw = struct.pack("!H", len(frame)) + frame
+    parts = [raw[index : index + CHUNK] for index in range(0, len(raw), CHUNK)] or [b""]
+    msg_id = os.urandom(2).hex()
+    names = [f"{label}.ch.lab" for label in DECOY_BEFORE]
     total = len(parts)
-    return [f"c{index:02d}t{total:02d}{part}" for index, part in enumerate(parts)]
+    for index, part in enumerate(parts):
+        names.append(f"{msg_id}.{index:02x}.{total:02x}.{part.hex().ljust(CHUNK * 2, '0')}.s.ch.lab")
+    names.extend(f"{label}.ch.lab" for label in DECOY_AFTER)
+    return names
 
 
-def take_label(qname: str) -> str | None:
+def classify(qname: str) -> tuple | None:
     labels = qname.lower().rstrip(".").split(".")
-    if len(labels) < 3 or labels[-2:] != ZONE.split("."):
+    if len(labels) < 2 or tuple(labels[-2:]) != ZONE:
         return None
-    return labels[0]
+    if len(labels) == 3 and labels[0] in set(DECOY_BEFORE + DECOY_AFTER):
+        return ("decoy",)
+    if len(labels) != 7 or labels[4] != "s":
+        return None
+    msg_id, index_s, total_s, hx = labels[0], labels[1], labels[2], labels[3]
+    if len(hx) != CHUNK * 2 or len(msg_id) != 4:
+        return None
+    try:
+        return ("data", msg_id, int(index_s, 16), int(total_s, 16), bytes.fromhex(hx))
+    except ValueError:
+        return None
 
 
 class Inbox:
-    def __init__(self) -> None:
-        self.parts: dict[int, str] = {}
-        self.total: int | None = None
+    def __init__(self, key: bytes | None) -> None:
+        self.key = key
+        self.msgs: dict[str, dict] = {}
 
-    def push(self, label: str) -> str | None:
-        if len(label) < 6 or label[0] != "c" or label[3] != "t":
+    def push(self, item: tuple) -> str | None:
+        if item[0] != "data":
             return None
-        try:
-            index = int(label[1:3])
-            total = int(label[4:6])
-        except ValueError:
+        _kind, msg_id, index, total, chunk = item
+        if total <= 0 or index >= total:
             return None
-        chunk = label[6:]
-        if self.total != total:
-            self.parts = {}
-            self.total = total
-        self.parts[index] = chunk
-        if len(self.parts) != total or any(i not in self.parts for i in range(total)):
+        state = self.msgs.get(msg_id)
+        if state is None or state["total"] != total:
+            state = {"total": total, "parts": {}}
+            self.msgs[msg_id] = state
+        state["parts"][index] = chunk
+        if len(state["parts"]) != total or any(i not in state["parts"] for i in range(total)):
             return None
-        raw = "".join(self.parts[i] for i in range(total))
-        self.parts = {}
-        self.total = None
-        try:
-            text = b32decode(raw).decode("utf-8")
-        except (ValueError, UnicodeDecodeError):
+        raw = b"".join(state["parts"][i] for i in range(total))
+        del self.msgs[msg_id]
+        if len(raw) < 2:
             return None
-        if "\n" not in text:
+        length = int.from_bytes(raw[:2], "big")
+        opened = open_frame(raw[2 : 2 + length], self.key)
+        if opened is None:
             return None
-        who, line = text.split("\n", 1)
+        who, line = opened
         stamp = time.strftime("%H:%M:%S")
-        return f"{stamp} {who}: {line}"
+        return f"{stamp}  {who}: {line}"
 
 
-def serve(bind: str, port: int) -> None:
+def serve(bind: str, port: int, key: bytes | None, color: bool) -> None:
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
         sock.bind((bind, port))
     except OSError as exc:
         raise SystemExit(f"не удалось занять {bind}:{port}: {exc}") from exc
-    print(f"dnsCC recv  {bind}:{port}  zone {ZONE}", flush=True)
-    print("жду запросы, Ctrl-C чтобы выйти", flush=True)
-    inbox = Inbox()
+    cipher = "payload encryption: on" if key else "payload encryption: off"
+    print(
+        banner(
+            [
+                ("  ◆  DNSCC recv", "1;36"),
+                ("  lab resolver, hex labels", "36"),
+                ("", ""),
+                (f"  listen {bind}:{port}", ""),
+                (f"  {cipher}", "32" if key else "2"),
+                ("  Ctrl-C to quit", ""),
+            ],
+            color,
+        ),
+        end="",
+        flush=True,
+    )
+    inbox = Inbox(key)
     try:
         while True:
             data, addr = sock.recvfrom(512)
             try:
                 qname, _end = decode_name(data, 12)
-                label = take_label(qname)
-                if label:
-                    line = inbox.push(label)
+                item = classify(qname)
+                if item:
+                    line = inbox.push(item)
                     if line:
                         print(line, flush=True)
                 sock.sendto(build_reply(data), addr)
@@ -153,61 +238,89 @@ def serve(bind: str, port: int) -> None:
         sock.close()
 
 
-def transmit(server: str, port: int, name: str, text: str) -> None:
+def transmit(server: str, port: int, name: str, text: str, key: bytes | None, color: bool) -> None:
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.settimeout(1.5)
     try:
-        for index, label in enumerate(frame_labels(name, text)):
-            query = build_query(f"{label}.{ZONE}", 0x1000 + index)
+        for index, qname in enumerate(qnames_for(name, text, key)):
+            if index:
+                time.sleep(GAP)
+            query = build_query(qname, 0x2000 + index)
             sock.sendto(query, (server, port))
             try:
-                sock.recvfrom(512)
+                reply, _addr = sock.recvfrom(512)
             except socket.timeout:
                 raise SystemExit(f"нет ответа от {server}:{port} — recv запущен?") from None
+            if len(reply) < 12 or reply[:2] != query[:2]:
+                raise SystemExit(f"странный ответ от {server}:{port}")
     finally:
         sock.close()
-    print("✓", flush=True)
+    print(paint("✓", "32", color), flush=True)
 
 
-def send_loop(server: str, port: int, name: str, message: str | None) -> None:
-    print(f"dnsCC send  {name} -> {server}:{port}", flush=True)
+def send_loop(server: str, port: int, name: str, message: str | None, key: bytes | None, color: bool) -> None:
+    cipher = "payload encryption: on" if key else "payload encryption: off"
+    print(
+        banner(
+            [
+                ("  ◆  DNSCC send", "1;36"),
+                ("  hex labels, resolver pace", "36"),
+                ("", ""),
+                (f'  chatting as "{name}"', "37"),
+                (f"  server {server}:{port}", ""),
+                (f"  {cipher}", "32" if key else "2"),
+                ("  type a line, Ctrl-D to quit", ""),
+            ],
+            color,
+        ),
+        end="",
+        flush=True,
+    )
     if message is not None:
-        transmit(server, port, name, " ".join(message.split()))
+        text = " ".join(message.split())
+        if not text:
+            raise SystemExit("пустое сообщение")
+        transmit(server, port, name, text, key, color)
         return
-    print("строка уходит в DNS-метки, Ctrl-D чтобы выйти", flush=True)
+    prompt = paint("> ", "36", color)
     try:
         while True:
             try:
-                line = input("> ")
+                line = input(prompt)
             except EOFError:
                 print()
                 return
             text = " ".join(line.split())
             if text:
-                transmit(server, port, name, text)
+                transmit(server, port, name, text, key, color)
     except KeyboardInterrupt:
         print()
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="lab DNS channel (local resolver only)")
+    parser = argparse.ArgumentParser(
+        prog="dnsCC.py",
+        description="Lab DNS channel. Hidden line in hex labels, plus ordinary decoy names.",
+    )
     sub = parser.add_subparsers(dest="cmd", required=True)
-
     recv_p = sub.add_parser("recv", help="поднять lab DNS и печатать входящие")
     recv_p.add_argument("--bind", default="127.0.0.1")
     recv_p.add_argument("--port", type=int, default=5353)
-
+    recv_p.add_argument("--key", default="")
     send_p = sub.add_parser("send", help="отправить строку DNS-запросами")
     send_p.add_argument("--server", required=True)
     send_p.add_argument("--port", type=int, default=5353)
-    send_p.add_argument("--name", default="user")
-    send_p.add_argument("--message", help="если не задано — интерактивный ввод")
-
+    send_p.add_argument("--name", default="anon")
+    send_p.add_argument("--message", help="если не задано — приглашение >")
+    send_p.add_argument("--key", default="")
     args = parser.parse_args()
+    color = sys.stdout.isatty()
+    key = derive_key(args.key) if args.key else None
     if args.cmd == "recv":
-        serve(args.bind, args.port)
+        serve(args.bind, args.port, key, color)
         return
-    send_loop(args.server, args.port, args.name, args.message)
+    nick = args.name.replace("\n", " ").strip() or "anon"
+    send_loop(args.server, args.port, nick, args.message, key, color)
 
 
 if __name__ == "__main__":
