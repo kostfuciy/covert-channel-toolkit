@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Lab chat inside ICMP echo requests.
 
-Each echo is 56 bytes of data, the same size as a default Linux ping.
-The first 8 bytes look like a ping timestamp. The line you type is split
-across as many of those echoes as it needs, with a short ping interval
-between them. --key seals the line with ChaCha20-Poly1305.
+Each echo is 56 bytes, the same size as a default Linux ping. The first
+16 bytes are a little-endian timeval, as iputils writes it, and the unused
+tail is the usual incrementing pattern. The line is split across as many
+echoes as it needs. The gap between them is about one second, like ping
+without -i. The identifier is the process id and the sequence counts up
+for the whole run. --key seals the line with ChaCha20-Poly1305.
 """
 
 from __future__ import annotations
@@ -12,21 +14,24 @@ from __future__ import annotations
 import argparse
 import hashlib
 import os
+import random
 import socket
 import struct
 import sys
 import threading
 import time
-import zlib
 
 MAGIC = b"ICCL"
 KIND_MSG = 1
 KIND_ACK = 2
-KIND_PAD = 3
 PAYLOAD = 56
-DATA_ROOM = 20
-GAP = 0.20
-ACK_WAIT = 1.5
+STAMP = 16
+NAME_ROOM = 12
+DATA_AT = 40
+DATA_ROOM = PAYLOAD - DATA_AT
+PACE_LO = 0.90
+PACE_HI = 1.10
+ACK_WAIT = 2.5
 AAD = b"icmpcc-msg"
 
 print_lock = threading.Lock()
@@ -51,51 +56,53 @@ def build_echo(ident: int, seq: int, payload: bytes) -> bytes:
     return head + payload
 
 
-def ping_stamp() -> bytes:
-    seconds = int(time.time()) & 0xFFFFFFFF
-    micros = int((time.time() % 1) * 1_000_000)
-    return struct.pack("!II", seconds, micros)
+def blank_ping() -> bytearray:
+    """56-byte Linux ping body: 16-byte timeval, then buf[i] = i."""
+    buf = bytearray(PAYLOAD)
+    now = time.time()
+    buf[0:8] = struct.pack("<Q", int(now))
+    buf[8:16] = struct.pack("<Q", int((now % 1) * 1_000_000))
+    for index in range(STAMP, PAYLOAD):
+        buf[index] = index
+    return buf
 
 
 def build_payload(kind: int, seq: int, index: int, total: int, name: str, data: bytes) -> bytes:
-    raw_name = name.encode("utf-8")[:16]
+    raw_name = name.encode("utf-8")[:NAME_ROOM]
     if len(data) > DATA_ROOM:
         raise ValueError("chunk is larger than a ping payload")
-    buf = bytearray(PAYLOAD)
-    buf[0:8] = ping_stamp()
-    buf[8:12] = MAGIC
-    buf[12] = kind
-    buf[13] = index & 0xFF
-    buf[14] = total & 0xFF
-    buf[15] = len(raw_name)
-    buf[16:32] = raw_name.ljust(16, b"\x00")
-    struct.pack_into("!HH", buf, 32, seq & 0xFFFF, len(data))
-    buf[36 : 36 + len(data)] = data
-    for offset in range(36 + len(data), PAYLOAD):
-        buf[offset] = (0x10 + offset) & 0xFF
+    buf = blank_ping()
+    buf[STAMP : STAMP + 4] = MAGIC
+    buf[20] = kind
+    buf[21] = index & 0xFF
+    buf[22] = total & 0xFF
+    buf[23] = len(raw_name)
+    buf[24 : 24 + NAME_ROOM] = raw_name.ljust(NAME_ROOM, b"\x00")
+    struct.pack_into("!HH", buf, 36, seq & 0xFFFF, len(data))
+    buf[DATA_AT : DATA_AT + len(data)] = data
     return bytes(buf)
 
 
 def parse_payload(payload: bytes) -> dict | None:
-    if len(payload) < PAYLOAD or payload[8:12] != MAGIC:
+    if len(payload) < PAYLOAD or payload[STAMP : STAMP + 4] != MAGIC:
         return None
-    name_len = payload[15]
-    if name_len > 16:
+    name_len = payload[23]
+    if name_len > NAME_ROOM:
         return None
-    seq, data_len = struct.unpack("!HH", payload[32:36])
+    seq, data_len = struct.unpack("!HH", payload[36:DATA_AT])
     if data_len > DATA_ROOM:
         return None
     try:
-        name = payload[16 : 16 + name_len].decode("utf-8")
+        name = payload[24 : 24 + name_len].decode("utf-8")
     except UnicodeDecodeError:
         return None
     return {
-        "kind": payload[12],
-        "index": payload[13],
-        "total": payload[14],
+        "kind": payload[20],
+        "index": payload[21],
+        "total": payload[22],
         "name": name,
         "seq": seq,
-        "data": bytes(payload[36 : 36 + data_len]),
+        "data": bytes(payload[DATA_AT : DATA_AT + data_len]),
     }
 
 
@@ -114,6 +121,10 @@ def chunks(blob: bytes) -> list[bytes]:
     if not blob:
         return [b""]
     return [blob[index : index + DATA_ROOM] for index in range(0, len(blob), DATA_ROOM)]
+
+
+def pace() -> None:
+    time.sleep(random.uniform(PACE_LO, PACE_HI))
 
 
 def aead():
@@ -181,8 +192,9 @@ class Chat:
         self.name = name
         self.key = key
         self.color = color
-        self.ident = zlib.crc32(name.encode("utf-8")) & 0xFFFF or 1
-        self.seq = 1
+        self.ident = os.getpid() & 0xFFFF or 1
+        self.icmp_seq = 0
+        self.msg_seq = 1
         try:
             self.sock = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_ICMP)
         except PermissionError as exc:
@@ -196,8 +208,22 @@ class Chat:
         self.bufs: dict[tuple[str, int], dict] = {}
         self.stop = threading.Event()
 
-    def send_payload(self, kind: int, seq: int, index: int, total: int, data: bytes) -> None:
-        packet = build_echo(self.ident, index, build_payload(kind, seq, index, total, self.name, data))
+    def next_seq(self) -> int:
+        seq = self.icmp_seq & 0xFFFF
+        self.icmp_seq += 1
+        return seq
+
+    def next_msg(self) -> int:
+        seq = self.msg_seq & 0xFFFF or 1
+        self.msg_seq += 1
+        return seq
+
+    def send_payload(self, kind: int, msg_seq: int, index: int, total: int, data: bytes) -> None:
+        packet = build_echo(
+            self.ident,
+            self.next_seq(),
+            build_payload(kind, msg_seq, index, total, self.name, data),
+        )
         with self.lock:
             self.sock.sendto(packet, (self.peer, 0))
 
@@ -266,17 +292,14 @@ class Chat:
         if len(parts) > 255:
             write_out(paint("✗ (message is too long)\n", "31", self.color))
             return
-        seq = self.seq
-        self.seq = (self.seq + 1) & 0xFFFF or 1
+        seq = self.next_msg()
         event = threading.Event()
         self.pending[seq] = event
         try:
             for index, piece in enumerate(parts):
                 if index:
-                    time.sleep(GAP)
+                    pace()
                 self.send_payload(KIND_MSG, seq, index, len(parts), piece)
-            time.sleep(GAP)
-            self.send_payload(KIND_PAD, seq, 0, 0, b"")
         except OSError as exc:
             write_out(paint(f"✗ ({exc})\n", "31", self.color))
             self.pending.pop(seq, None)
@@ -293,7 +316,7 @@ class Chat:
 def main() -> None:
     parser = argparse.ArgumentParser(
         prog="icmpCC.py",
-        description="ICMP lab chat. Echo data is 56 bytes, like a Linux ping.",
+        description="ICMP lab chat. Echo data is 56 bytes, paced about once a second.",
         usage="icmpCC.py --peer <ip> [--name <nick>] [--key <passphrase>]",
     )
     parser.add_argument("--peer", required=True, help="IP собеседника")
@@ -309,7 +332,7 @@ def main() -> None:
         banner(
             [
                 ("  ◆  ICMPCC", "1;36"),
-                ("  echo data 56 bytes, like ping", "36"),
+                ("  56-byte echo, about 1s apart", "36"),
                 ("", ""),
                 (f'  chatting as "{nick}"', "37"),
                 (f"  peer {args.peer}", ""),
