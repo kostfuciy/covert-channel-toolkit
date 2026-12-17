@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """Lab DNS channel.
 
-`recv` is a tiny DNS server. `send` hides the line in one hostname label
-that looks like a static-asset hash, not a chain of short hex labels.
-A short line is one such name plus www and api. Queries are a few hundred
-milliseconds apart, and each query id is random. --key seals the line with
-ChaCha20-Poly1305. Nothing here uses the public DNS.
+`recv` is a tiny DNS server. `send` hides the line in which ordinary host
+names it looks up, not in a counter or a hex label. A short line is a run of
+names such as www, cdn, mail, docs and api under the lab zone. Queries are a
+few hundred milliseconds apart, and each query id is random. --key seals the
+line with ChaCha20-Poly1305. Nothing here uses the public DNS.
 """
 
 from __future__ import annotations
@@ -20,12 +20,18 @@ import sys
 import time
 
 ZONE = ("ch", "lab")
-CHUNK = 27
 PACE_LO = 0.25
 PACE_HI = 0.55
 AAD = b"dnscc-msg"
-DECOY_BEFORE = ("www",)
-DECOY_AFTER = ("api",)
+MAX_FRAME = 400
+# 32 everyday labels, 5 bits each. No digits, so a counter cannot sit in the name.
+VOCAB = (
+    "cdn", "static", "img", "images", "assets", "media", "fonts", "css",
+    "mail", "smtp", "imap", "webmail", "mx", "ftp", "files", "download",
+    "blog", "news", "shop", "store", "docs", "wiki", "help", "support",
+    "status", "login", "account", "auth", "portal", "admin", "edge", "origin",
+)
+VOCAB_INDEX = {label: index for index, label in enumerate(VOCAB)}
 
 
 def paint(text: str, code: str, enabled: bool) -> str:
@@ -141,64 +147,84 @@ def build_reply(query: bytes) -> bytes:
     return header + question + answer
 
 
+def to_bits(data: bytes) -> list[int]:
+    bits: list[int] = []
+    for byte in data:
+        for shift in range(7, -1, -1):
+            bits.append((byte >> shift) & 1)
+    return bits
+
+
+def bits_to_bytes(bits: list[int]) -> bytes:
+    raw = bytearray()
+    for index in range(0, len(bits) - 7, 8):
+        value = 0
+        for bit in bits[index : index + 8]:
+            value = (value << 1) | bit
+        raw.append(value)
+    return bytes(raw)
+
+
 def qnames_for(name: str, text: str, key: bytes | None) -> list[str]:
     frame = seal_frame(name, text, key)
-    raw = struct.pack("!H", len(frame)) + frame
-    parts = [raw[index : index + CHUNK] for index in range(0, len(raw), CHUNK)] or [b""]
-    msg_id = os.urandom(2).hex()
-    names = [f"{label}.ch.lab" for label in DECOY_BEFORE]
-    total = len(parts)
-    for index, part in enumerate(parts):
-        label = f"{msg_id}{index:02x}{total:02x}{part.hex()}"
-        if len(label) > 63:
-            raise ValueError("DNS-метка длиннее 63 символов")
-        names.append(f"{label}.static.ch.lab")
-    names.extend(f"{label}.ch.lab" for label in DECOY_AFTER)
+    if len(frame) > MAX_FRAME:
+        raise ValueError("сообщение слишком длинное для этого lab-канала")
+    bits = to_bits(struct.pack("!H", len(frame)) + frame)
+    while len(bits) % 5:
+        bits.append(0)
+    names = ["www.ch.lab"]
+    for index in range(0, len(bits), 5):
+        value = 0
+        for bit in bits[index : index + 5]:
+            value = (value << 1) | bit
+        names.append(f"{VOCAB[value]}.ch.lab")
+    names.append("api.ch.lab")
     return names
 
 
 def classify(qname: str) -> tuple | None:
     labels = qname.lower().rstrip(".").split(".")
-    if len(labels) < 2 or tuple(labels[-2:]) != ZONE:
+    if len(labels) != 3 or tuple(labels[-2:]) != ZONE:
         return None
-    if len(labels) == 3 and labels[0] in set(DECOY_BEFORE + DECOY_AFTER):
-        return ("decoy",)
-    if len(labels) != 4 or labels[1] != "static":
+    host = labels[0]
+    if host == "www":
+        return ("start",)
+    if host == "api":
+        return ("end",)
+    index = VOCAB_INDEX.get(host)
+    if index is None:
         return None
-    blob = labels[0]
-    if len(blob) < 8 or (len(blob) - 8) % 2:
-        return None
-    msg_id, index_s, total_s, hx = blob[:4], blob[4:6], blob[6:8], blob[8:]
-    try:
-        return ("data", msg_id, int(index_s, 16), int(total_s, 16), bytes.fromhex(hx))
-    except ValueError:
-        return None
+    return ("bits", index)
 
 
 class Inbox:
     def __init__(self, key: bytes | None) -> None:
         self.key = key
-        self.msgs: dict[str, dict] = {}
+        self.bits: dict[str, list[int]] = {}
 
-    def push(self, item: tuple) -> str | None:
-        if item[0] != "data":
+    def push(self, addr: str, item: tuple) -> str | None:
+        if item[0] == "start":
+            self.bits[addr] = []
             return None
-        _kind, msg_id, index, total, chunk = item
-        if total <= 0 or index >= total:
+        if item[0] == "bits":
+            buf = self.bits.get(addr)
+            if buf is None:
+                return None
+            value = item[1]
+            for shift in range(4, -1, -1):
+                buf.append((value >> shift) & 1)
             return None
-        state = self.msgs.get(msg_id)
-        if state is None or state["total"] != total:
-            state = {"total": total, "parts": {}}
-            self.msgs[msg_id] = state
-        state["parts"][index] = chunk
-        if len(state["parts"]) != total or any(i not in state["parts"] for i in range(total)):
+        if item[0] != "end":
             return None
-        raw = b"".join(state["parts"][i] for i in range(total))
-        del self.msgs[msg_id]
-        if len(raw) < 2:
+        bits = self.bits.pop(addr, None)
+        if not bits or len(bits) < 16:
             return None
-        length = int.from_bytes(raw[:2], "big")
-        opened = open_frame(raw[2 : 2 + length], self.key)
+        length = 0
+        for bit in bits[:16]:
+            length = (length << 1) | bit
+        if length <= 0 or length > MAX_FRAME or len(bits) < 16 + length * 8:
+            return None
+        opened = open_frame(bits_to_bytes(bits[16 : 16 + length * 8]), self.key)
         if opened is None:
             return None
         who, line = opened
@@ -217,7 +243,7 @@ def serve(bind: str, port: int, key: bytes | None, color: bool) -> None:
         banner(
             [
                 ("  ◆  DNSCC recv", "1;36"),
-                ("  lab resolver, one hash label", "36"),
+                ("  ordinary names under ch.lab", "36"),
                 ("", ""),
                 (f"  listen {bind}:{port}", ""),
                 (f"  {cipher}", "32" if key else "2"),
@@ -236,7 +262,7 @@ def serve(bind: str, port: int, key: bytes | None, color: bool) -> None:
                 qname, _end = decode_name(data, 12)
                 item = classify(qname)
                 if item:
-                    line = inbox.push(item)
+                    line = inbox.push(addr[0], item)
                     if line:
                         print(line, flush=True)
                 sock.sendto(build_reply(data), addr)
@@ -274,7 +300,7 @@ def send_loop(server: str, port: int, name: str, message: str | None, key: bytes
         banner(
             [
                 ("  ◆  DNSCC send", "1;36"),
-                ("  one hash label, a few lookups", "36"),
+                ("  www, cdn, mail, docs, api", "36"),
                 ("", ""),
                 (f'  chatting as "{name}"', "37"),
                 (f"  server {server}:{port}", ""),
@@ -310,7 +336,7 @@ def send_loop(server: str, port: int, name: str, message: str | None, key: bytes
 def main() -> None:
     parser = argparse.ArgumentParser(
         prog="dnsCC.py",
-        description="Lab DNS channel. Hidden line in one hash-like label, plus www and api.",
+        description="Lab DNS channel. Hidden line in a run of ordinary hostnames.",
     )
     sub = parser.add_subparsers(dest="cmd", required=True)
     recv_p = sub.add_parser("recv", help="поднять lab DNS и печатать входящие")
