@@ -128,15 +128,27 @@ python3 udpCC.py --relay 192.168.2.10 --name bob --room lobby
 | `--prune-every` | как часто проверять тихих | `30s` |
 | `--verbose` | лог join, poll и пересылки | выкл |
 
+Прямой обмен. На машине А в `--peer` стоит адрес Б, на машине Б — адрес А. Пароля нет ни у кого:
+
 ```bash
 # машина А, 192.168.2.10
 sudo python3 icmpCC.py --peer 192.168.2.20 --name alice
 
 # машина Б, 192.168.2.20
+sudo python3 icmpCC.py --peer 192.168.2.10 --name bob
+```
+
+С паролем на обеих сторонах одинаковая фраза. Если `--key` стоит только у одной машины, вторая строку не прочитает:
+
+```bash
+pip install cryptography
+# машина А
+sudo python3 icmpCC.py --peer 192.168.2.20 --name alice --key "same phrase"
+# машина Б
 sudo python3 icmpCC.py --peer 192.168.2.10 --name bob --key "same phrase"
 ```
 
-На А пароль тот же, если он указан у Б. Комната: relay на машине А, оба клиента смотрят на её адрес.
+Комната через relay. Relay запускается на одной из машин, здесь на А. Оба клиента смотрят на её адрес, оба без пароля (или оба с одним и тем же `--key`). `--peer` и `--relay` вместе указать нельзя.
 
 ```bash
 # машина А, 192.168.2.10
@@ -144,7 +156,7 @@ sudo python3 icmpCCrelay.py --addr 192.168.2.10
 sudo python3 icmpCC.py --relay 192.168.2.10 --name alice --room lobby
 
 # машина Б, 192.168.2.20
-sudo python3 icmpCC.py --relay 192.168.2.10 --name bob --room lobby --verbose
+sudo python3 icmpCC.py --relay 192.168.2.10 --name bob --room lobby
 ```
 
 ```text
