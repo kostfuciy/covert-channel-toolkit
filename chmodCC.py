@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Storage channel in ordinary UNIX modes.
 
-The secret is not the file text. note-00.txt, note-01.txt, ... keep one of
-eight modes that ls already shows on a normal tree (644, 664, 755, ...).
-Three bits per file. readme.md and status.txt are cover and stay 0644.
---key seals the line with ChaCha20-Poly1305 before those bits are written.
+The secret is not the file text. send chmods regular files that are already
+in the directory — any names, any contents — and does not rewrite them.
+Each file keeps one of eight modes people actually use (644, 664, 755, ...),
+three bits per file. Missing carriers are added as ordinary notes, only as
+many as the line needs. --key seals the line with ChaCha20-Poly1305.
 """
 
 from __future__ import annotations
@@ -22,17 +23,27 @@ MODES = (
     0o755,
     0o600,
     0o640,
-    0o744,
-    0o604,
-    0o764,
+    0o750,
+    0o700,
+    0o775,
 )
 MODE_BITS = {mode: index for index, mode in enumerate(MODES)}
 COVER = (
     "status nominal. clocks agree and the notes in this folder are ordinary. "
     "nothing in the file text is the message. the next edit should look the same. "
 )
+PLAIN_NAMES = (
+    "readme.md",
+    "notes.txt",
+    "draft.txt",
+    "todo.txt",
+    "meeting.md",
+    "scratch.txt",
+    "budget.csv",
+    "log.txt",
+)
 AAD = b"chmodcc-msg"
-MARGIN_FILES = 2
+CHMOD_GAP = 0.08
 
 
 def die(message: str) -> None:
@@ -125,34 +136,23 @@ def modes_for(bits: list[int]) -> list[int]:
     return picked
 
 
-def cover_text(need: int, salt: int) -> bytes:
+def cover_text(need: int) -> bytes:
     raw = bytearray()
-    step = 0
     while len(raw) < need:
         raw.extend(COVER.encode("utf-8"))
         raw.append(0x20)
-        step += 1
-        if step > 8:
-            break
-    raw = raw[:need]
-    if salt:
-        raw[-1:] = bytes([(raw[-1] + salt) & 0x7F | 0x20])
-    return bytes(raw)
+    return bytes(raw[:need])
 
 
-def note_name(index: int) -> str:
-    return f"note-{index:02d}.txt"
-
-
-def our_notes(path: Path) -> list[Path]:
-    found: list[tuple[int, Path]] = []
+def regular_files(path: Path) -> list[Path]:
+    found: list[Path] = []
     for child in path.iterdir():
-        name = child.name
-        if child.is_file() and name.startswith("note-") and name.endswith(".txt"):
-            tail = name[5:-4]
-            if tail.isdigit():
-                found.append((int(tail), child))
-    return [item[1] for item in sorted(found)]
+        if child.name.startswith("."):
+            continue
+        if child.is_symlink() or not child.is_file():
+            continue
+        found.append(child)
+    return sorted(found, key=lambda item: item.name)
 
 
 def ensure_dir(path: Path, need_write: bool) -> None:
@@ -164,21 +164,32 @@ def ensure_dir(path: Path, need_write: bool) -> None:
         die(f"нет прав на запись в {path}")
 
 
-def clear_ours(path: Path) -> None:
-    for child in list(path.iterdir()):
-        if not child.is_file():
-            continue
-        if child.name in {"readme.md", "status.txt"} or child in our_notes(path):
-            try:
-                child.unlink()
-            except OSError as exc:
-                die(f"не удалось удалить {child.name}: {exc}")
+def fresh_name(path: Path, used: set[str]) -> str:
+    for name in PLAIN_NAMES:
+        if name not in used and not (path / name).exists():
+            return name
+    index = 1
+    while True:
+        name = f"page-{index:02d}.txt"
+        if name not in used and not (path / name).exists():
+            return name
+        index += 1
 
 
-def write_file(path: Path, text: bytes, mode: int, when: float) -> None:
-    path.write_bytes(text)
-    os.chmod(path, mode)
-    os.utime(path, (when, when))
+def ensure_carriers(path: Path, need: int) -> list[Path]:
+    files = regular_files(path)
+    used = {item.name for item in files}
+    while len(files) < need:
+        name = fresh_name(path, used)
+        dest = path / name
+        try:
+            dest.write_bytes(cover_text(80 + (len(files) % 4) * 20))
+            os.chmod(dest, 0o644)
+        except OSError as exc:
+            die(f"не удалось создать {name}: {exc}")
+        used.add(name)
+        files = regular_files(path)
+    return files
 
 
 def send(path: Path, name: str, message: str, key: bytes | None) -> int:
@@ -190,44 +201,44 @@ def send(path: Path, name: str, message: str, key: bytes | None) -> int:
     if len(raw) > 4095:
         die("сообщение слишком длинное для этого lab-канала")
     modes = modes_for(to_bits(raw))
-    modes.extend(MODES[(index * 3) % len(MODES)] for index in range(MARGIN_FILES))
     ensure_dir(path, True)
-    clear_ours(path)
-    now = time.time()
+    files = ensure_carriers(path, len(modes))
     try:
-        write_file(path / "readme.md", cover_text(180, 1), 0o644, now - 2.0)
-        write_file(path / "status.txt", cover_text(120, 2), 0o644, now - 1.2)
         for index, mode in enumerate(modes):
-            write_file(path / note_name(index), cover_text(96 + (index % 5) * 12, index + 3), mode, now - 0.4 * (len(modes) - index))
+            if index:
+                time.sleep(CHMOD_GAP)
+            os.chmod(files[index], mode)
     except OSError as exc:
-        die(f"не удалось записать файлы: {exc}")
+        die(f"не удалось сменить права у {files[index].name}: {exc}")
     return len(modes)
 
 
 def decode(path: Path, key: bytes | None) -> tuple[str, str]:
     ensure_dir(path, False)
-    notes = our_notes(path)
-    if not notes:
-        raise ValueError(f"в {path} нет note-XX.txt — send ещё не запускали")
+    files = regular_files(path)
+    if not files:
+        raise ValueError(f"в {path} нет обычных файлов — send ещё не запускали")
     bits: list[int] = []
-    for note in notes:
+    for note in files:
         mode = os.stat(note).st_mode & 0o777
         try:
             value = MODE_BITS[mode]
         except KeyError:
-            raise ValueError(f"неожиданные права у {note.name}: {oct(mode)}") from None
+            break
         bits.extend(((value >> 2) & 1, (value >> 1) & 1, value & 1))
-    raw = bits_to_bytes(bits)
-    if len(raw) < 2:
-        raise ValueError("в правах слишком мало данных")
-    length = int.from_bytes(raw[:2], "big")
-    blob = raw[2 : 2 + length]
-    if len(blob) != length:
-        raise ValueError("передача оборвана: не хватает файлов note-XX.txt")
-    opened = open_frame(blob, key)
-    if opened is None:
-        raise ValueError("не удалось прочитать сообщение (другой --key или повреждённые права)")
-    return opened
+        raw = bits_to_bytes(bits)
+        if len(raw) < 2:
+            continue
+        length = int.from_bytes(raw[:2], "big")
+        if length <= 0 or length > 4095:
+            break
+        if len(raw) < 2 + length:
+            continue
+        opened = open_frame(raw[2 : 2 + length], key)
+        if opened is None:
+            raise ValueError("не удалось прочитать сообщение (другой --key или повреждённые права)")
+        return opened
+    raise ValueError("в правах файлов нет целого сообщения")
 
 
 def show(who: str, text: str, color: bool) -> None:
@@ -238,16 +249,13 @@ def show(who: str, text: str, color: bool) -> None:
 def watch(path: Path, key: bytes | None, color: bool) -> None:
     print("жду каталог, Ctrl-C чтобы выйти", flush=True)
     previous: tuple | None = None
-    shown: tuple[str, str] | None = None
+    shown: tuple | None = None
     while True:
         try:
-            if path.is_dir():
-                snap = tuple(
-                    (note.name, os.stat(note).st_mode & 0o777)
-                    for note in our_notes(path)
-                )
-            else:
-                snap = tuple()
+            snap = tuple(
+                (note.name, os.stat(note).st_mode & 0o777)
+                for note in regular_files(path)
+            ) if path.is_dir() else tuple()
         except OSError:
             snap = tuple()
         if snap and snap == previous and snap != shown:
@@ -266,7 +274,7 @@ def watch(path: Path, key: bytes | None, color: bool) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(
         prog="chmodCC.py",
-        description="Hide a line in ordinary UNIX modes of note-XX.txt.",
+        description="Hide a line in ordinary UNIX modes of files already in a directory.",
     )
     sub = parser.add_subparsers(dest="cmd", required=True)
     send_p = sub.add_parser("send", help="записать строку в права файлов")
@@ -288,7 +296,7 @@ def main() -> None:
         banner(
             [
                 (f"  ◆  CHMODCC {title}", "1;36"),
-                ("  ordinary modes, 3 bits each", "36"),
+                ("  everyday modes, files left intact", "36"),
                 ("", ""),
                 (f"  dir {path}", ""),
                 (f"  {cipher}", "32" if key else "2"),
@@ -315,12 +323,12 @@ def main() -> None:
 
     def once(message: str) -> None:
         count = send(path, nick, message, key)
-        print(paint(f"✓  {count} notes\n", "32", color), end="", flush=True)
+        print(paint(f"✓  {count} files\n", "32", color), end="", flush=True)
 
     if args.message is not None:
         once(args.message)
         return
-    print("строка уходит в права note-XX.txt, Ctrl-D чтобы выйти", flush=True)
+    print("строка уходит в права уже лежащих файлов, Ctrl-D чтобы выйти", flush=True)
     prompt = paint("> ", "36", color)
     try:
         while True:
