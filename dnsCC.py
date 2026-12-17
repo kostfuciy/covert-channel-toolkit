@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Lab DNS channel.
 
-`recv` is a tiny DNS server. `send` hides the line in hex labels that look
-like short cache ids, not one long base32 name. A couple of ordinary names
-(www, cdn) go out with every line. Queries are paced like a stub resolver.
---key seals the line with ChaCha20-Poly1305. Nothing here uses the public DNS.
+`recv` is a tiny DNS server. `send` hides the line in one hostname label
+that looks like a static-asset hash, not a chain of short hex labels.
+A short line is one such name plus www and api. Queries are a few hundred
+milliseconds apart, and each query id is random. --key seals the line with
+ChaCha20-Poly1305. Nothing here uses the public DNS.
 """
 
 from __future__ import annotations
@@ -12,17 +13,19 @@ from __future__ import annotations
 import argparse
 import hashlib
 import os
+import random
 import socket
 import struct
 import sys
 import time
 
 ZONE = ("ch", "lab")
-CHUNK = 16
-GAP = 0.05
+CHUNK = 27
+PACE_LO = 0.25
+PACE_HI = 0.55
 AAD = b"dnscc-msg"
 DECOY_BEFORE = ("www",)
-DECOY_AFTER = ("cdn",)
+DECOY_AFTER = ("api",)
 
 
 def paint(text: str, code: str, enabled: bool) -> str:
@@ -118,8 +121,11 @@ def decode_name(packet: bytes, offset: int) -> tuple[str, int]:
 
 
 def build_query(qname: str, ident: int) -> bytes:
-    header = ident.to_bytes(2, "big") + b"\x01\x00" + b"\x00\x01" + b"\x00\x00\x00\x00\x00\x00"
-    return header + encode_name(qname) + b"\x00\x01\x00\x01"
+    header = struct.pack("!HHHHHH", ident & 0xFFFF, 0x0100, 1, 0, 0, 1)
+    question = encode_name(qname) + struct.pack("!HH", 1, 1)
+    # OPT, the extra record a stub resolver usually adds.
+    opt = b"\x00" + struct.pack("!HHIH", 41, 1232, 0, 0)
+    return header + question + opt
 
 
 def build_reply(query: bytes) -> bytes:
@@ -131,7 +137,7 @@ def build_reply(query: bytes) -> bytes:
     end += 1
     question = query[12 : end + 4]
     header = query[:2] + b"\x84\x00" + b"\x00\x01\x00\x01" + b"\x00\x00\x00\x00"
-    answer = b"\xc0\x0c" + b"\x00\x01\x00\x01" + (60).to_bytes(4, "big") + b"\x00\x04" + bytes([127, 0, 0, 1])
+    answer = b"\xc0\x0c" + b"\x00\x01\x00\x01" + (300).to_bytes(4, "big") + b"\x00\x04" + bytes([127, 0, 0, 1])
     return header + question + answer
 
 
@@ -143,7 +149,10 @@ def qnames_for(name: str, text: str, key: bytes | None) -> list[str]:
     names = [f"{label}.ch.lab" for label in DECOY_BEFORE]
     total = len(parts)
     for index, part in enumerate(parts):
-        names.append(f"{msg_id}.{index:02x}.{total:02x}.{part.hex().ljust(CHUNK * 2, '0')}.s.ch.lab")
+        label = f"{msg_id}{index:02x}{total:02x}{part.hex()}"
+        if len(label) > 63:
+            raise ValueError("DNS-метка длиннее 63 символов")
+        names.append(f"{label}.static.ch.lab")
     names.extend(f"{label}.ch.lab" for label in DECOY_AFTER)
     return names
 
@@ -154,11 +163,12 @@ def classify(qname: str) -> tuple | None:
         return None
     if len(labels) == 3 and labels[0] in set(DECOY_BEFORE + DECOY_AFTER):
         return ("decoy",)
-    if len(labels) != 7 or labels[4] != "s":
+    if len(labels) != 4 or labels[1] != "static":
         return None
-    msg_id, index_s, total_s, hx = labels[0], labels[1], labels[2], labels[3]
-    if len(hx) != CHUNK * 2 or len(msg_id) != 4:
+    blob = labels[0]
+    if len(blob) < 8 or (len(blob) - 8) % 2:
         return None
+    msg_id, index_s, total_s, hx = blob[:4], blob[4:6], blob[6:8], blob[8:]
     try:
         return ("data", msg_id, int(index_s, 16), int(total_s, 16), bytes.fromhex(hx))
     except ValueError:
@@ -207,7 +217,7 @@ def serve(bind: str, port: int, key: bytes | None, color: bool) -> None:
         banner(
             [
                 ("  ◆  DNSCC recv", "1;36"),
-                ("  lab resolver, hex labels", "36"),
+                ("  lab resolver, one hash label", "36"),
                 ("", ""),
                 (f"  listen {bind}:{port}", ""),
                 (f"  {cipher}", "32" if key else "2"),
@@ -244,8 +254,8 @@ def transmit(server: str, port: int, name: str, text: str, key: bytes | None, co
     try:
         for index, qname in enumerate(qnames_for(name, text, key)):
             if index:
-                time.sleep(GAP)
-            query = build_query(qname, 0x2000 + index)
+                time.sleep(random.uniform(PACE_LO, PACE_HI))
+            query = build_query(qname, random.randrange(1, 65536))
             sock.sendto(query, (server, port))
             try:
                 reply, _addr = sock.recvfrom(512)
@@ -264,7 +274,7 @@ def send_loop(server: str, port: int, name: str, message: str | None, key: bytes
         banner(
             [
                 ("  ◆  DNSCC send", "1;36"),
-                ("  hex labels, resolver pace", "36"),
+                ("  one hash label, a few lookups", "36"),
                 ("", ""),
                 (f'  chatting as "{name}"', "37"),
                 (f"  server {server}:{port}", ""),
@@ -300,7 +310,7 @@ def send_loop(server: str, port: int, name: str, message: str | None, key: bytes
 def main() -> None:
     parser = argparse.ArgumentParser(
         prog="dnsCC.py",
-        description="Lab DNS channel. Hidden line in hex labels, plus ordinary decoy names.",
+        description="Lab DNS channel. Hidden line in one hash-like label, plus www and api.",
     )
     sub = parser.add_subparsers(dest="cmd", required=True)
     recv_p = sub.add_parser("recv", help="поднять lab DNS и печатать входящие")
