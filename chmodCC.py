@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Storage channel in ordinary UNIX modes.
 
-The secret is not the file text. send chmods regular files that are already
-in the directory — any names, any contents — and does not rewrite them.
-Each file keeps one of eight modes people actually use (644, 664, 755, ...),
-three bits per file. Missing carriers are added as ordinary notes, only as
-many as the line needs. --key seals the line with ChaCha20-Poly1305.
+The secret is not the file text. send only chmods regular files that are
+already in the directory you pass with --dir — any names, any contents —
+and does not create or rewrite them. Each file keeps one of eight everyday
+modes (644, 664, 755, ...), three bits per file. If the folder does not
+hold enough files, send stops and says how many are missing.
+--key seals the line with ChaCha20-Poly1305.
 """
 
 from __future__ import annotations
@@ -28,20 +29,6 @@ MODES = (
     0o775,
 )
 MODE_BITS = {mode: index for index, mode in enumerate(MODES)}
-COVER = (
-    "status nominal. clocks agree and the notes in this folder are ordinary. "
-    "nothing in the file text is the message. the next edit should look the same. "
-)
-PLAIN_NAMES = (
-    "readme.md",
-    "notes.txt",
-    "draft.txt",
-    "todo.txt",
-    "meeting.md",
-    "scratch.txt",
-    "budget.csv",
-    "log.txt",
-)
 AAD = b"chmodcc-msg"
 CHMOD_GAP = 0.08
 
@@ -136,14 +123,6 @@ def modes_for(bits: list[int]) -> list[int]:
     return picked
 
 
-def cover_text(need: int) -> bytes:
-    raw = bytearray()
-    while len(raw) < need:
-        raw.extend(COVER.encode("utf-8"))
-        raw.append(0x20)
-    return bytes(raw[:need])
-
-
 def regular_files(path: Path) -> list[Path]:
     found: list[Path] = []
     for child in path.iterdir():
@@ -164,34 +143,6 @@ def ensure_dir(path: Path, need_write: bool) -> None:
         die(f"нет прав на запись в {path}")
 
 
-def fresh_name(path: Path, used: set[str]) -> str:
-    for name in PLAIN_NAMES:
-        if name not in used and not (path / name).exists():
-            return name
-    index = 1
-    while True:
-        name = f"page-{index:02d}.txt"
-        if name not in used and not (path / name).exists():
-            return name
-        index += 1
-
-
-def ensure_carriers(path: Path, need: int) -> list[Path]:
-    files = regular_files(path)
-    used = {item.name for item in files}
-    while len(files) < need:
-        name = fresh_name(path, used)
-        dest = path / name
-        try:
-            dest.write_bytes(cover_text(80 + (len(files) % 4) * 20))
-            os.chmod(dest, 0o644)
-        except OSError as exc:
-            die(f"не удалось создать {name}: {exc}")
-        used.add(name)
-        files = regular_files(path)
-    return files
-
-
 def send(path: Path, name: str, message: str, key: bytes | None) -> int:
     text = " ".join(message.split())
     if not text:
@@ -202,7 +153,12 @@ def send(path: Path, name: str, message: str, key: bytes | None) -> int:
         die("сообщение слишком длинное для этого lab-канала")
     modes = modes_for(to_bits(raw))
     ensure_dir(path, True)
-    files = ensure_carriers(path, len(modes))
+    files = regular_files(path)
+    if len(files) < len(modes):
+        die(
+            f"в {path} обычных файлов {len(files)}, для этой строки нужно {len(modes)}. "
+            "Положите их в каталог сами — скрипт файлы не создаёт."
+        )
     try:
         for index, mode in enumerate(modes):
             if index:
@@ -328,7 +284,7 @@ def main() -> None:
     if args.message is not None:
         once(args.message)
         return
-    print("строка уходит в права уже лежащих файлов, Ctrl-D чтобы выйти", flush=True)
+    print("строка уходит в права файлов из --dir, Ctrl-D чтобы выйти", flush=True)
     prompt = paint("> ", "36", color)
     try:
         while True:
