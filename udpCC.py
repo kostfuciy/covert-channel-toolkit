@@ -18,16 +18,17 @@ import sys
 import threading
 import time
 
-# Bit 0 and bit 1 stay far enough apart that LAN / VM jitter of a few dozen
-# milliseconds does not flip a bit or split one message into two frames.
-# Pad gaps are not bits. Idle is the quiet that ends the frame.
-GAP0 = 0.060
-GAP1 = 0.180
-PAD = 0.360
-IDLE = 0.900
+# 0 and 1 are far enough apart for a virtual machine (about 40 ms of slack).
+# A gap that is neither bit is longer than bit 1, not shorter: a short sleep
+# on a VM stretches into the bit-0 window and would be read as a zero.
+# Idle is only a little longer than that pad, and it only ends the frame.
+GAP0 = 0.036
+GAP1 = 0.120
+PAD = 0.200
+IDLE = 0.280
 MID01 = (GAP0 + GAP1) / 2
 MID1PAD = (GAP1 + PAD) / 2
-ACK_WAIT = 1.5
+ACK_WAIT = 1.0
 KEEPALIVE = 20.0
 COVER_LO = 80
 COVER_HI = 200
