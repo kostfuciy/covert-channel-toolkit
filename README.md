@@ -17,7 +17,8 @@ cd covert-channel-toolkit
 |---|---|---|---|---|
 | `udpCC.py` | паузы между UDP | сеть, IP собеседника | нет | интерактивный чат |
 | `udpCCrelay.py` | тот же UDP, общая комната | сеть | нет | несколько участников через relay |
-| `icmpCC.py` | ICMP echo по 56 байт, как ping | сеть, IP собеседника | да, raw socket | интерактивный чат |
+| `icmpCC.py` | ICMP echo по 56 байт, как ping | сеть | да, raw socket | интерактивный чат |
+| `icmpCCrelay.py` | тот же ICMP, общая комната | сеть | да, raw socket | интерактивный чат |
 | `chmodCC.py` | обычные права уже лежащих файлов | общая директория | нет | send/recv, есть `--watch` |
 | `dnsCC.py` | одна hash-метка DNS-запроса | свой lab DNS | нет | recv слушает, send шлёт строки |
 
