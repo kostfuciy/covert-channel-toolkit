@@ -59,22 +59,43 @@ python3 udpCC.py --peer 192.0.2.10 --name alice --key "same phrase"
 python3 udpCC.py --peer 192.0.2.20 --name bob --key "same phrase"
 ```
 
-Оба процесса на одной машине слушают один порт `12000`, поэтому порты разводят:
+Оба процесса на одной машине слушают один порт `12000`, поэтому порты разводят. Без ключа:
 
 ```bash
 python3 udpCC.py --peer 127.0.0.1 --name alice --port 12001 --peer-port 12002
 python3 udpCC.py --peer 127.0.0.1 --name bob --port 12002 --peer-port 12001
 ```
 
-Комната через relay. Relay сразу пересылает каждую датаграмму остальным в комнате, поэтому паузы не собираются в один буфер.
+Та же машина, с одним паролем у обоих процессов:
+
+```bash
+python3 udpCC.py --peer 127.0.0.1 --name alice --port 12001 --peer-port 12002 --key "same phrase"
+python3 udpCC.py --peer 127.0.0.1 --name bob --port 12002 --peer-port 12001 --key "same phrase"
+```
+
+Комната через relay. Relay сразу пересылает каждую датаграмму остальным в комнате, поэтому паузы не собираются в один буфер. `--peer` и `--relay` вместе указать нельзя.
+
+Без ключа. Relay на `192.0.2.1`:
 
 ```bash
 python3 udpCCrelay.py --bind 0.0.0.0 --port 12000
+# машина А
 python3 udpCC.py --relay 192.0.2.1 --name alice --room lobby
+# машина Б
 python3 udpCC.py --relay 192.0.2.1 --name bob --room lobby
 ```
 
-`--peer` и `--relay` вместе указать нельзя. Выход из чата: Ctrl-D или Ctrl-C.
+С паролем. Фраза одна и та же у всех в комнате:
+
+```bash
+python3 udpCCrelay.py --bind 0.0.0.0 --port 12000
+# машина А
+python3 udpCC.py --relay 192.0.2.1 --name alice --room lobby --key "same phrase"
+# машина Б
+python3 udpCC.py --relay 192.0.2.1 --name bob --room lobby --key "same phrase"
+```
+
+Выход из чата: Ctrl-D или Ctrl-C.
 
 Типичные сбои: фаервол режет UDP 12000; разный `--key`; relay и клиенты в разных комнатах. Пауза 0 — около 36 мс, пауза 1 — около 120 мс, пауза без бита — около 200 мс, кадр закрывается после тишины ~280 мс.
 
@@ -108,6 +129,22 @@ sudo python3 icmpCC.py --peer 192.0.2.20 --name bob --key "same phrase"
 
 Если прав нет, скрипт так и пишет. Оба конца должны пропускать ICMP. Свой pid в идентификаторе нужен, чтобы сторона не читала собственный запрос.
 
+Relay у `icmpCC.py` нет: ни `--relay`, ни комнаты. Так можно говорить только напрямую, с `--peer`. Это не упущение в тексте, в скрипте этого режима нет.
+
+Два процесса на одной машине, оба с `--peer 127.0.0.1`. Без ключа:
+
+```bash
+sudo python3 icmpCC.py --peer 127.0.0.1 --name alice
+sudo python3 icmpCC.py --peer 127.0.0.1 --name bob
+```
+
+Та же машина, с одним паролем:
+
+```bash
+sudo python3 icmpCC.py --peer 127.0.0.1 --name alice --key "same phrase"
+sudo python3 icmpCC.py --peer 127.0.0.1 --name bob --key "same phrase"
+```
+
 ```text
 > на связи
 ✓
@@ -127,20 +164,29 @@ sudo python3 icmpCC.py --peer 192.0.2.20 --name bob --key "same phrase"
 
 С `--key` строка сначала закрывается ChaCha20-Poly1305. Пароль у `send` и у `recv` один и тот же. Посторонние файлы не удаляются. Каталог без права на запись, пустая строка и чужой ключ дают понятную ошибку. На файловой системе без UNIX mode канал не работает. `chmod` сработает на обычном файле, которым вы владеете; симлинки и каталоги пропускаются.
 
-Общая папка, без ключа. Файлы в неё кладёте вы, скрипт их не создаёт:
+Каталог указывает `--dir`. Скрипт сам файлы не создаёт.
+
+Уже готовая папка, в ней хватает обычных файлов. Без ключа:
+
+```bash
+python3 chmodCC.py send --dir /home/alice/notes --name alice
+python3 chmodCC.py recv --dir /home/alice/notes
+```
+
+Та же готовая папка, один пароль у send и у recv:
+
+```bash
+python3 chmodCC.py send --dir /home/alice/notes --name alice --key "same phrase"
+python3 chmodCC.py recv --dir /home/alice/notes --key "same phrase"
+```
+
+Пустая папка. Сначала кладёте в неё файлы сами, потом те же команды. Для короткой строки их нужно несколько десятков:
 
 ```bash
 mkdir -p /tmp/ccbox
 for i in $(seq -w 1 60); do printf 'note\n' > "/tmp/ccbox/f-$i.txt"; done
 python3 chmodCC.py send --dir /tmp/ccbox --name alice --message "секрет"
 python3 chmodCC.py recv --dir /tmp/ccbox
-```
-
-С паролем. И отправка, и чтение с одним `--key`:
-
-```bash
-python3 chmodCC.py send --dir /tmp/ccbox --name alice --message "секрет" --key "same phrase"
-python3 chmodCC.py recv --dir /tmp/ccbox --key "same phrase"
 ```
 
 Без `--message` у send то же приглашение `>`. `recv --watch` печатает новую строку, когда набор прав устаканился:
@@ -216,7 +262,16 @@ python3 dnsCC.py recv --bind 0.0.0.0 --port 5353
 python3 dnsCC.py send --server 192.0.2.10 --port 5353 --name alice
 ```
 
-chmod, общая папка, не сеть:
+chmod — не сеть, а каталог в `--dir`.
+
+Готовая папка, где файлы уже лежат:
+
+```bash
+python3 chmodCC.py send --dir /home/alice/notes --name alice
+python3 chmodCC.py recv --dir /home/alice/notes
+```
+
+Пустая папка: сначала файлы, потом запуск.
 
 ```bash
 mkdir -p /tmp/ccbox
