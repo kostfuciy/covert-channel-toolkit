@@ -18,16 +18,16 @@ import sys
 import threading
 import time
 
-# Pauses sit in the same range as ordinary UDP pacing (games, voice):
-# bit 0 is a short gap, bit 1 is about 3x longer, pad/idle close the frame.
-# Spread stays wide enough that a few milliseconds of LAN jitter does not flip a bit.
-GAP0 = 0.016
-GAP1 = 0.048
-PAD = 0.096
-IDLE = 0.150
+# Bit 0 and bit 1 stay far enough apart that LAN / VM jitter of a few dozen
+# milliseconds does not flip a bit or split one message into two frames.
+# Pad gaps are not bits. Idle is the quiet that ends the frame.
+GAP0 = 0.060
+GAP1 = 0.180
+PAD = 0.360
+IDLE = 0.900
 MID01 = (GAP0 + GAP1) / 2
 MID1PAD = (GAP1 + PAD) / 2
-ACK_WAIT = 0.75
+ACK_WAIT = 1.5
 KEEPALIVE = 20.0
 COVER_LO = 80
 COVER_HI = 200
@@ -64,6 +64,27 @@ def bits_to_bytes(bits: list[int]) -> bytes:
             value = (value << 1) | bit
         raw.append(value)
     return bytes(raw)
+
+
+def pack_hidden(text: bytes) -> bytes:
+    if not text:
+        return b""
+    if len(text) > 4096:
+        raise ValueError("hidden message is too long")
+    return len(text).to_bytes(2, "big") + text
+
+
+def unpack_hidden(bits: list[int]) -> str:
+    raw = bits_to_bytes(bits)
+    if len(raw) < 2:
+        return ""
+    length = int.from_bytes(raw[:2], "big")
+    if length <= 0 or length > 4096 or len(raw) < 2 + length:
+        return ""
+    try:
+        return raw[2 : 2 + length].decode("utf-8")
+    except UnicodeDecodeError:
+        return ""
 
 
 def classify_gap(gap: float) -> int | None:
@@ -303,11 +324,15 @@ class Session:
             self.sock.sendto(ack, frame["reply"])
         except OSError:
             pass
-        raw = bits_to_bytes(frame["bits"])
-        hidden = ""
-        if raw:
-            hidden = raw.decode("utf-8", "replace")
-        visible = b"".join(frame["parts"]).split(b"\n", 1)[0].decode("utf-8", "replace").strip()
+        hidden = unpack_hidden(frame["bits"])
+        blob = b"".join(frame["parts"])
+        # Cover is "nick: text\\n" plus filler. Only the line before the
+        # newline is the chat message. A later frame that is only filler
+        # has no newline and must not be printed.
+        if b"\n" not in blob:
+            visible = ""
+        else:
+            visible = blob.split(b"\n", 1)[0].decode("utf-8", "replace").strip()
         if not visible and not hidden:
             return
         clock = time.strftime("%H:%M:%S")
@@ -445,7 +470,7 @@ def main() -> int:
             if not overt and not secret:
                 continue
             visible = f"{nick}: {overt}" if overt else nick
-            hidden = secret.encode("utf-8")
+            hidden = pack_hidden(secret.encode("utf-8"))
             try:
                 delivered = session.send_line(dest, visible, hidden)
             except ValueError as error:
